@@ -1,12 +1,18 @@
-## 🛠️ Infrastructure Setup
+## 🛠️ Terraform - Infrastructure Provisioning
+
+This layer clones the templates baked by `/proxmox` into running VMs and LXCs: the K3s server/agent nodes, the Ollama LXC, and the Ansible LXC. It runs entirely inside a pinned `hashicorp/terraform` Docker container, so you don't need Terraform installed locally.
+
+> **Prerequisite:** run `/proxmox/run.sh` first - the VM and LXC templates referenced here must already exist on the Proxmox host, or `apply` will fail.
+
+---
 
 ### 1. Proxmox Permissions (Least Privilege)
 
-To manage the infrastructure with Terraform without using the `root` account, follow these steps to create a dedicated user and role.
+Instead of using the `root` account, create a dedicated Terraform user and role.
 
 #### A. Create the Custom Role
 
-Create the custom role named **TerraformRole** with following privileges (see command) using Proxmox UI by navigating to **Datacenter > Permissions > Roles** or Run this command in the **Proxmox Host Shell** to create a role with the specific privileges required for Cloud-init and VM management:
+Via **Datacenter > Permissions > Roles** in the UI, or from the **Proxmox Host Shell**:
 
 ```bash
 pveum role add TerraformRole -privs "Datastore.Allocate Datastore.AllocateSpace Datastore.Audit SDN.Use Sys.Modify VM.Allocate VM.Audit VM.Clone VM.Config.CDROM VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network VM.Config.Options VM.Console VM.PowerMgmt"
@@ -14,67 +20,89 @@ pveum role add TerraformRole -privs "Datastore.Allocate Datastore.AllocateSpace 
 
 #### B. Create the User & API Token
 
-1. **Create User**: Go to **Datacenter > Permissions > Users** and add a user named `terraform-user@pve`.
-2. **Generate Token**: Go to **API Tokens**, select the user, and set the Token ID to `terraform`.
-* **Important**: Uncheck "Privilege Separation" so the token inherits the user's permissions.
-
-
-3. **Save Secret**: Copy the **Secret Value** immediately; you will need it for your `.env` file.
+1. **Create User**: Go to **Datacenter > Permissions > Users** and add `terraform-user@pve`.
+2. **Generate Token**: Go to **API Tokens**, select the user, set the Token ID to `terraform`.
+   - **Important**: Uncheck "Privilege Separation" so the token inherits the user's permissions.
+3. **Save Secret**: Copy the secret value immediately - you'll need it for `.env`.
 
 #### C. Assign ACL Permissions
 
-Assign the role to the user at the Datacenter level to ensure it can manage resources across the node:
-
 1. Go to **Datacenter > Permissions**.
 2. Click **Add > User Permission**.
-3. Set **Path** to `/`, **User** to `terraform-user@pve`, and **Role** to `TerraformRole`.
+3. Set **Path** to `/`, **User** to `terraform-user@pve`, **Role** to `TerraformRole`.
 4. Ensure **Propagate** is checked.
 
 ---
 
 ### 2. Local Environment Configuration
 
-This project uses a `.env` file to handle secrets safely.
+Secrets are handled via a `.env` file, which is git-ignored - never commit it.
 
-1. Copy the example template:
 ```bash
 cp .env.example .env
 ```
 
+Fill in `.env`:
 
-2. Fill in your specific Proxmox details in `.env`:
-* `TF_VAR_proxmox_api_url`: Your PVE IP (e.g., `https://192.168.18.100:8006/`)
-* `TF_VAR_proxmox_api_token_id`: `terraform-user@pve!terraform`
-* `TF_VAR_proxmox_api_token_secret`: The secret UUID you saved earlier.
+| Variable | Value |
+| :--- | :--- |
+| `TF_VAR_proxmox_api_url` | Your PVE URL, e.g. `https://192.168.18.100:8006/` |
+| `TF_VAR_proxmox_api_token_id` | `terraform-user@pve!terraform` |
+| `TF_VAR_proxmox_api_token_secret` | The secret UUID saved in step 1.B |
+| `TF_VAR_ssh_public_key` | The list of public SSH keys, e.g. ["your-workstation's-public-ssh-key"] |
+| `TF_VAR_root_password` | Root password injected into every VM/LXC |
 
-* `TF_VAR_ssh_public_key`: `your_public_ssh_key_here`
-* `TF_VAR_ci_password`: `password`
+Then set your node specs (counts, sizes, IPs) in `environments/dev/config.auto.tfvars` - this file **is** tracked in git (it's whitelisted in `.gitignore`), since it holds shape/topology, not secrets.
 
 ---
 
 ### 3. Deployment
 
-The `run_tf.sh` script wraps Docker Compose to run Terraform commands inside a consistent container environment.
+`run.sh` wraps `docker compose run --rm terraform` so every command runs inside a consistent, pinned Terraform container:
 
 ```bash
-# To preview changes
-./run_tf.sh plan pve
+chmod +x run.sh
 
-# To deploy the cluster
-./run_tf.sh apply pve
+# Preview changes
+./run.sh plan dev
 
-# To tear down the cluster
-./run_tf.sh destroy pve
+# Apply
+./run.sh apply dev
+
+# Tear down
+./run.sh destroy dev
+```
+
+`dev` is the environment name - it maps to `environments/dev/`. To view outputs (Ansible LXC IP, K3s node IPs, Ollama IP) after an apply:
+
+```bash
+docker compose run --rm terraform -chdir=environments/dev output
 ```
 
 ---
 
 ### 4. SSH Troubleshooting
 
-If you recreate VMs and get a `REMOTE HOST IDENTIFICATION HAS CHANGED` error, clear the old key from your local machine:
+If you recreate VMs/LXCs and get a `REMOTE HOST IDENTIFICATION HAS CHANGED` error, clear the stale key from your local `known_hosts`:
 
 ```bash
-ssh-keygen -R <VM_IP_ADDRESS>
+ssh-keygen -R <VM_OR_LXC_IP>
 ```
 
 ---
+
+### Notes
+
+- `terraform.tfstate` and `.env` are git-ignored on purpose - they contain secrets (including, in state's case, the generated Ansible private key). Treat any copy of this repo that includes them as sensitive.
+- The `ansible-stack` module also provisions a `tls_private_key`, writes it to `../data/keys/ansible_ed25519{,.pub}` (mounted from the container's `/data`), and pushes the public half into every other VM/LXC's `authorized_keys` - so Ansible can SSH into every node without any manual key distribution.
+- `provider.insecure = true` disables TLS certificate verification against the Proxmox API - fine for a self-signed cert on a home LAN, not something to carry into a real prod environment.
+
+### Single-host assumptions (by design, for now)
+
+This setup currently assumes **one** Proxmox host, referenced twice in the repo in two different forms:
+- `proxmox/run.sh` → `proxmox_host` (bare IP, used for SSH template baking)
+- `terraform/.env` → `TF_VAR_proxmox_api_url` (full HTTPS URL, used for the Terraform provider's API calls)
+
+These aren't the same code path, so keeping them in sync is manual today. If the host's address ever changes, update both. Each stack module (`k3s`, `ai`, `ansible`) also hardcodes `node = "pve"` internally, which only works because everything currently lives on one node.
+
+None of this is broken - it's just scoped to a single-node homelab. The plan for going beyond that (multiple Proxmox nodes, remote state, real secrets management) is tracked in the root `README.md` roadmap under "Prod-readiness track," rather than solved here preemptively.

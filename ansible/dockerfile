@@ -1,0 +1,2 @@
+FROM python:3.14.6-alpine3.24
+RUN pip install --no-cache-dir ansible==14.1.0 && apk add --no-cache curl openssh-client

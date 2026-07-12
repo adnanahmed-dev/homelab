@@ -1,6 +1,6 @@
 services:
   terraform:
-    image: hashicorp/terraform:1.14
+    image: hashicorp/terraform:1.15.7
     container_name: terraform
     volumes:
       - .:/config

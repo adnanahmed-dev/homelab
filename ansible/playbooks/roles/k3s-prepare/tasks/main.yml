@@ -1,0 +1,202 @@
+---
+# =============================================================================
+# 01_preflight.yml
+# Runs on ALL nodes (server + agents) before K3s is installed.
+# Tasks:
+#   1. Disable swap permanently
+#   2. Load required kernel modules
+#   3. Apply sysctl settings for Kubernetes networking
+#   4. Configure UFW with the ports K3s needs
+#   5. Update /etc/hosts so nodes can resolve each other by hostname
+#   6. Install prerequisite packages
+# =============================================================================
+
+# -------------------------------------------------------------------------
+# 1. SWAP
+# -------------------------------------------------------------------------
+
+- name: Disable swap immediately (runtime)
+  ansible.builtin.command: swapoff -a
+  when: ansible_swaptotal_mb > 0
+  changed_when: ansible_swaptotal_mb > 0
+
+- name: Remove swap entries from /etc/fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    # Matches any non-comment line that contains the word "swap"
+    regexp: '^([^#].*\s+swap\s+.*)$'
+    replace: '# \1'
+
+- name: Mask swap.target so swap never re-enables on boot
+  ansible.builtin.systemd:
+    name: swap.target
+    masked: true
+    enabled: false
+
+# -------------------------------------------------------------------------
+# 2. KERNEL MODULES
+# -------------------------------------------------------------------------
+
+- name: Ensure kernel modules load at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/k3s.conf
+    content: |
+      br_netfilter
+      overlay
+    mode: "0644"
+
+- name: Load kernel modules now (without rebooting)
+  community.general.modprobe:
+    name: "{{ item }}"
+    state: present
+  loop:
+    - br_netfilter
+    - overlay
+
+# -------------------------------------------------------------------------
+# 3. SYSCTL — Kubernetes networking requirements
+# -------------------------------------------------------------------------
+
+- name: Apply sysctl settings for Kubernetes networking
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/90-k3s.conf
+    reload: true
+    state: present
+  loop:
+    # Enable IPv4 packet forwarding (pods must route across nodes)
+    - { key: net.ipv4.ip_forward,                   value: "1" }
+    # Allow iptables to see bridged traffic (required by Flannel)
+    - { key: net.bridge.bridge-nf-call-iptables,    value: "1" }
+    - { key: net.bridge.bridge-nf-call-ip6tables,   value: "1" }
+
+# -------------------------------------------------------------------------
+# 4. UFW
+# -------------------------------------------------------------------------
+
+- name: Install UFW
+  ansible.builtin.apt:
+    name: ufw
+    state: present
+
+- name: Set UFW default policies (deny in, allow out)
+  community.general.ufw:
+    direction: "{{ item.direction }}"
+    policy: "{{ item.policy }}"
+  loop:
+    - { direction: incoming, policy: deny  }
+    - { direction: outgoing, policy: allow }
+
+- name: Allow SSH (port 22) — must come before enabling UFW
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+    comment: "SSH"
+
+- name: Allow Kubernetes API server (from VM subnet only)
+  community.general.ufw:
+    rule: allow
+    port: "6443"
+    proto: tcp
+    src: "{{ vm_subnet }}"
+    comment: "K3s API server"
+
+- name: Allow Flannel VXLAN (from VM subnet only)
+  community.general.ufw:
+    rule: allow
+    port: "8472"
+    proto: udp
+    src: "{{ vm_subnet }}"
+    comment: "Flannel VXLAN"
+
+- name: Allow kubelet (from VM subnet only)
+  community.general.ufw:
+    rule: allow
+    port: "10250"
+    proto: tcp
+    src: "{{ vm_subnet }}"
+    comment: "kubelet"
+
+- name: Allow pod CIDR traffic
+  community.general.ufw:
+    rule: allow
+    src: "{{ cluster_cidr }}"
+    comment: "Pod CIDR"
+
+- name: Allow service CIDR traffic
+  community.general.ufw:
+    rule: allow
+    src: "{{ service_cidr }}"
+    comment: "Service CIDR"
+
+- name: Allow NodePort range (external access to services)
+  community.general.ufw:
+    rule: allow
+    port: "{{ nodeport_range_start }}:{{ nodeport_range_end }}"
+    proto: tcp
+    comment: "NodePort services"
+
+- name: Allow all traffic within the VM subnet (inter-node trust)
+  community.general.ufw:
+    rule: allow
+    src: "{{ vm_subnet }}"
+    comment: "VM subnet — inter-node"
+
+- name: Enable UFW (idempotent — safe to run repeatedly)
+  community.general.ufw:
+    state: enabled
+
+# -------------------------------------------------------------------------
+# 5. /etc/hosts — nodes resolve each other by hostname
+# -------------------------------------------------------------------------
+
+- name: Populate /etc/hosts with all cluster node IPs
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    block: |
+      # K3s cluster nodes (managed by Ansible)
+      {% for host in groups[k3s_cluster_group] %}
+      {{ hostvars[host].ansible_host }}  {{ host }}
+      {% endfor %}
+    marker: "# {mark} K3S ANSIBLE BLOCK"
+
+# -------------------------------------------------------------------------
+# 6. PREREQUISITES
+# -------------------------------------------------------------------------
+
+- name: Install prerequisite packages
+  ansible.builtin.apt:
+    name:
+      - curl
+      - ca-certificates
+      - apt-transport-https
+      - gnupg
+    state: present
+
+# -------------------------------------------------------------------------
+# VERIFY
+# -------------------------------------------------------------------------
+
+- name: Confirm swap is off
+  ansible.builtin.command: swapon --show
+  register: swap_check
+  changed_when: false
+  failed_when: swap_check.stdout | length > 0
+
+- name: Confirm ip_forward is enabled
+  ansible.builtin.command: sysctl net.ipv4.ip_forward
+  register: ipfwd_check
+  changed_when: false
+  failed_when: "'= 1' not in ipfwd_check.stdout"
+
+- name: Confirm UFW is active
+  ansible.builtin.command: ufw status
+  register: ufw_status
+  changed_when: false
+  failed_when: "'Status: active' not in ufw_status.stdout"
+
+- name: Show UFW status
+  ansible.builtin.debug:
+    msg: "{{ ufw_status.stdout_lines }}"

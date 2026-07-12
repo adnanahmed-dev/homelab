@@ -1,0 +1,147 @@
+---
+# =============================================================================
+# Runs on the SERVER node only.
+# Tasks:
+#   1. Ensure a local tmp directory exists on the Ansible controller
+#   2. Download and run the K3s install script (server mode)
+#   3. Enable and start the k3s systemd service
+#   4. Wait for the server to become Ready
+#   5. Fetch the node token → saved locally for Agent's Playbook
+#   6. Fetch the kubeconfig → saved locally, with 127.0.0.1 replaced by the
+#      real server IP so it's usable from the Ansible controller
+#   7. Verify the cluster by listing nodes from the server
+# =============================================================================
+
+# -------------------------------------------------------------------------
+# 1. CREATE LOCAL TMP DIR (on the Ansible controller)
+# -------------------------------------------------------------------------
+
+- name: Ensure local tmp directory exists (Ansible controller)
+  ansible.builtin.file:
+    path: "{{ local_tmp_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+
+# -------------------------------------------------------------------------
+# 2. INSTALL K3s (SERVER)
+# -------------------------------------------------------------------------
+
+- name: Download K3s install script
+  ansible.builtin.get_url:
+    url: https://get.k3s.io
+    dest: /tmp/k3s-install.sh
+    mode: "0755"
+    force: false
+
+- name: Install K3s server
+  # Environment variables are the official way to pass flags to the install
+  # script. INSTALL_K3S_VERSION pins the exact release from all.yml.
+  ansible.builtin.command: /tmp/k3s-install.sh
+  environment:
+    INSTALL_K3S_VERSION: "{{ k3s_version }}"
+    K3S_KUBECONFIG_MODE: "644"
+    INSTALL_K3S_EXEC: >-
+      server
+      --node-name={{ inventory_hostname }}
+      --flannel-iface={{ flannel_iface }}
+      --cluster-cidr={{ cluster_cidr }}
+      --service-cidr={{ service_cidr }}
+      --node-ip={{ ansible_host }}
+      --write-kubeconfig-mode=644
+  args:
+    creates: /usr/local/bin/k3s   # skip if k3s binary already exists
+
+# -------------------------------------------------------------------------
+# 3. ENABLE & START SERVICE
+# -------------------------------------------------------------------------
+
+- name: Enable and start k3s service
+  ansible.builtin.systemd:
+    name: k3s
+    enabled: true
+    state: started
+    daemon_reload: true
+
+# -------------------------------------------------------------------------
+# 4. WAIT FOR SERVER TO BE READY
+# -------------------------------------------------------------------------
+
+- name: Wait for k3s to create the node-token file
+  ansible.builtin.wait_for:
+    path: "{{ k3s_token_path }}"
+    state: present
+    timeout: 120
+
+- name: Wait for the API server to be reachable
+  ansible.builtin.wait_for:
+    host: "{{ ansible_host }}"
+    port: 6443
+    timeout: 120
+
+- name: Wait for the server node to reach Ready state
+  ansible.builtin.command: >
+    k3s kubectl get node {{ inventory_hostname }}
+    --no-headers
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+  register: node_status
+  until: node_status.stdout == "True"
+  retries: 20
+  delay: 10
+  changed_when: false
+
+# -------------------------------------------------------------------------
+# 5. FETCH TOKEN → local controller
+# -------------------------------------------------------------------------
+
+- name: Read node token from server
+  ansible.builtin.slurp:
+    src: "{{ k3s_token_path }}"
+  register: k3s_token_raw
+
+- name: Decode token and save as a fact
+  ansible.builtin.set_fact:
+    k3s_token: "{{ k3s_token_raw.content | b64decode | trim }}"
+    no_log: true
+
+- name: Save token to local tmp file (used by 03_k3s_agents.yml)
+  ansible.builtin.copy:
+    content: "{{ k3s_token }}"
+    dest: "{{ local_tmp_dir }}/node-token"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+
+# -------------------------------------------------------------------------
+# 6. FETCH KUBECONFIG → local controller
+# -------------------------------------------------------------------------
+
+- name: Fetch kubeconfig from server
+  ansible.builtin.fetch:
+    src: "{{ k3s_kubeconfig_path }}"
+    dest: "{{ local_tmp_dir }}/k3s.yaml"
+    flat: true
+
+- name: Replace 127.0.0.1 with server IP in the local kubeconfig
+  # The bundled kubeconfig points to localhost; we need the real server IP
+  # so kubectl works from the Ansible controller.
+  ansible.builtin.replace:
+    path: "{{ local_tmp_dir }}/k3s.yaml"
+    regexp: 'https://127\.0\.0\.1:6443'
+    replace: "https://{{ k3s_server_ip }}:6443"
+  delegate_to: localhost
+  become: false
+
+# -------------------------------------------------------------------------
+# 7. VERIFY
+# -------------------------------------------------------------------------
+
+- name: Show cluster nodes (from server)
+  ansible.builtin.command: k3s kubectl get nodes -o wide
+  register: nodes_out
+  changed_when: false
+
+- name: Print node list
+  ansible.builtin.debug:
+    msg: "{{ nodes_out.stdout_lines }}"

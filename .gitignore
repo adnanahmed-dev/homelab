@@ -14,6 +14,7 @@ crash.*.log
 # If you want to commit the blueprint, change this to !terraform.tfvars
 *.tfvars
 *.tfvars.json
+!config.auto.tfvars
 
 .terraform.tfstate.lock.info
 .terraformrc

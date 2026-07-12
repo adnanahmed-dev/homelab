@@ -1,0 +1,93 @@
+---
+# =============================================================================
+# 03_k3s_agents.yml
+# Runs on ALL AGENT nodes (node-agent-1, node-agent-2, node-agent-3).
+# Tasks:
+#   1. Read the node token saved by Playbook 02
+#   2. Run the K3s install script (agent mode) pointing at the server
+#   3. Enable and start the k3s-agent systemd service
+#   4. Wait for each agent to appear as Ready in the cluster
+# =============================================================================
+
+# -------------------------------------------------------------------------
+# 1. INSTALL K3s (AGENT)
+# -------------------------------------------------------------------------
+
+- name: Verify node-token file exists on controller
+  ansible.builtin.stat:
+    path: "{{ local_tmp_dir }}/node-token"
+  register: token_file
+  delegate_to: localhost
+  become: false
+
+- name: Fail early if token file is missing
+  ansible.builtin.fail:
+    msg: >
+      Token file not found at {{ local_tmp_dir }}/node-token.
+  when: not token_file.stat.exists
+
+- name: Download K3s install script
+  ansible.builtin.get_url:
+    url: https://get.k3s.io
+    dest: /tmp/k3s-install.sh
+    mode: "0755"
+    force: false
+
+- name: Install K3s agent
+  ansible.builtin.command: /tmp/k3s-install.sh
+  environment:
+    INSTALL_K3S_VERSION: "{{ k3s_version }}"
+    # K3S_URL tells the script to install in agent mode and where to find
+    # the server. K3S_TOKEN authenticates this agent to the server.
+    K3S_URL: "https://{{ k3s_server_ip }}:6443"
+    K3S_TOKEN: "{{ k3s_token }}"
+    INSTALL_K3S_EXEC: >-
+      agent
+      --node-name={{ inventory_hostname }}
+      --flannel-iface={{ flannel_iface }}
+      --node-ip={{ ansible_host }}
+  args:
+    creates: /usr/local/bin/k3s   # skip if already installed
+
+# -------------------------------------------------------------------------
+# 2. ENABLE & START SERVICE
+# -------------------------------------------------------------------------
+
+- name: Enable and start k3s-agent service
+  ansible.builtin.systemd:
+    name: k3s-agent
+    enabled: true
+    state: started
+    daemon_reload: true
+
+# -------------------------------------------------------------------------
+# 3. WAIT FOR EACH AGENT TO JOIN THE CLUSTER
+# -------------------------------------------------------------------------
+
+- name: Wait for agent node to reach Ready state
+  # We run kubectl on the SERVER and check for this agent's hostname.
+  # The delegation is important — agents don't have kubectl.
+  ansible.builtin.command: >
+    k3s kubectl get node {{ inventory_hostname }}
+    --no-headers
+    -o custom-columns=STATUS:.status.conditions[-1].type
+  register: agent_status
+  until: agent_status.stdout.strip() == "Ready"
+  retries: 24
+  delay: 10
+  changed_when: false
+  delegate_to: "{{ groups[k3s_server_group][0] }}"
+
+# -------------------------------------------------------------------------
+# VERIFY
+# -------------------------------------------------------------------------
+
+- name: Confirm k3s-agent service is running
+  ansible.builtin.command: systemctl is-active k3s-agent
+  register: agent_svc
+  changed_when: false
+  failed_when: agent_svc.stdout.strip() != "active"
+
+- name: Show k3s-agent service status
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }} — k3s-agent: {{ agent_svc.stdout.strip() }}"

@@ -1,0 +1,143 @@
+---
+# =============================================================================
+# Installs and configures Ollama on the target host(s).
+# Tasks:
+#   1. Ensure required packages are installed, and detect existing state
+#   2. Install Ollama via the official installer (only if not already present)
+#   3. Configure the systemd override (custom host/port bind, parallelism)
+#   4. Reload systemd and enable/start the Ollama service
+#   5. Wait for the Ollama API to be ready
+#   6. Pull the configured models
+#   7. Verify the installed Ollama version
+# =============================================================================
+
+# -------------------------------------------------------------------------
+# 1. PACKAGES & EXISTING STATE
+# -------------------------------------------------------------------------
+
+- name: Ensure required packages are installed
+  ansible.builtin.package:
+    name:
+      - curl
+      - zstd
+    state: present
+
+- name: Check if Ollama binary exists
+  ansible.builtin.command: which ollama
+  register: ollama_binary_exists
+  changed_when: false
+  failed_when: false
+
+- name: Check if Ollama systemd service exists
+  ansible.builtin.stat:
+    path: /etc/systemd/system/ollama.service
+  register: ollama_service_exists
+  when: ansible_facts['service_mgr'] == 'systemd'
+
+- name: Set Ollama needs install
+  ansible.builtin.set_fact:
+    ollama_needs_install: >-
+      {{ ollama_binary_exists.rc != 0 or
+        (ollama_service_exists is defined and
+          ollama_service_exists.stat.exists | default(false) | bool == false) }}
+
+# -------------------------------------------------------------------------
+# 2. INSTALL OLLAMA
+# -------------------------------------------------------------------------
+
+- name: Install Ollama
+  # Only runs if the service file doesn't exist yet (see ollama_needs_install).
+  ansible.builtin.shell:
+    cmd: set -o pipefail && curl -fsSL {{ ollama_install_script }} | sh
+    executable: /bin/bash
+  args:
+    creates: /etc/systemd/system/ollama.service
+  when: ollama_needs_install
+
+# -------------------------------------------------------------------------
+# 3. CONFIGURE SYSTEMD OVERRIDE
+# -------------------------------------------------------------------------
+
+- name: Create Ollama systemd override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/ollama.service.d
+    state: directory
+    mode: "0755"
+
+- name: Configure Ollama systemd override
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ollama.service.d/override.conf
+    mode: "0644"
+    content: |
+      [Service]
+      Environment="OLLAMA_HOST={{ ollama_host_bind }}:{{ ollama_port }}"
+      Environment="OLLAMA_NUM_PARALLEL=2"
+  notify: Reload and restart Ollama
+
+- name: Apply Ollama override now
+  # Flush immediately rather than waiting for end-of-play: every task below
+  # this point assumes Ollama is already listening on ollama_host_bind:ollama_port.
+  ansible.builtin.meta: flush_handlers
+
+# -------------------------------------------------------------------------
+# 4. RELOAD & START SERVICE
+# -------------------------------------------------------------------------
+
+- name: Reload systemd daemon
+  # Picks up the new service file dropped by the installer.
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Check Ollama service file exists
+  ansible.builtin.stat:
+    path: /etc/systemd/system/ollama.service
+  register: ollama_service_file
+  failed_when: not ollama_service_file.stat.exists
+
+- name: Enable and start Ollama service
+  ansible.builtin.systemd:
+    name: ollama
+    enabled: true
+    state: started
+
+# -------------------------------------------------------------------------
+# 5. WAIT FOR API
+# -------------------------------------------------------------------------
+
+- name: Wait for Ollama API to be ready
+  # Blocks further tasks until the API is actually accepting connections.
+  ansible.builtin.uri:
+    url: "http://localhost:{{ ollama_port }}"
+    status_code: 200
+  register: ollama_api
+  retries: 10
+  delay: 3
+  until: ollama_api.status == 200
+
+# -------------------------------------------------------------------------
+# 6. PULL MODELS
+# -------------------------------------------------------------------------
+
+- name: Pull Ollama models
+  # Skips the loop entirely if the list is empty, and marks unchanged when
+  # the model is already up to date.
+  ansible.builtin.command:
+    cmd: ollama pull {{ item }}
+  loop: "{{ ollama_models }}"
+  when: ollama_models | length > 0
+  register: model_pull
+  changed_when: "'already up to date' not in model_pull.stdout"
+
+# -------------------------------------------------------------------------
+# 7. VERIFY
+# -------------------------------------------------------------------------
+
+- name: Verify Ollama version
+  ansible.builtin.command:
+    cmd: ollama --version
+  register: ollama_version
+  changed_when: false
+
+- name: Show installed Ollama version
+  ansible.builtin.debug:
+    msg: "{{ ollama_version.stdout }}"

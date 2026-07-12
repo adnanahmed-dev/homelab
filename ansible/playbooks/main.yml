@@ -1,0 +1,27 @@
+- name: Prepare Systems
+  hosts: all
+  roles:
+    - prepare
+
+- name: K3s Prepare
+  hosts: k3s
+  become: true
+  roles:
+    - k3s-prepare
+
+- name: Install K3s — Server Node
+  hosts: k3s-c*-server
+  become: true
+  roles:
+    - k3s-server
+
+- name: Install K3s — Agent Nodes
+  hosts: k3s-c*-agent
+  become: true
+  roles:
+    - k3s-agent
+
+- name: Install Ollama
+  hosts: ollama
+  roles:
+    - ollama

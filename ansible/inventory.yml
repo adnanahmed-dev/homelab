@@ -1,0 +1,40 @@
+ollama:
+  hosts:
+    ollama-1:
+      ansible_host: 192.168.18.231
+  vars:
+    ollama_install_script: "https://ollama.com/install.sh"
+    ollama_user: "ollama"           # Service runs as this user (created by installer)
+    ollama_models: ["llama3.2:3b"]  #["llama3.2:3b","qwen2.5-coder:7b","nemotron-3-nano"]
+    ollama_host_bind: "0.0.0.0"     # Set to 127.0.0.1 to restrict to localhost
+    ollama_port: 11434
+
+k3s:
+  children:
+    k3s-c1:
+      children:
+        k3s-c1-server:
+          hosts:
+            k3s-c1-server-1:
+              ansible_host: 192.168.18.201
+        k3s-c1-agent:
+          hosts:
+            k3s-c1-agent-1:
+              ansible_host: 192.168.18.211
+            k3s-c1-agent-2:
+              ansible_host: 192.168.18.212
+      vars:
+        k3s_server_ip: "192.168.18.201"
+        local_tmp_dir: "/tmp/k3s-ansible/c1"   # cluster-scoped token dir
+        k3s_server_group: "k3s-c1-server"
+        k3s_cluster_group: "k3s-c1"
+  vars:
+    k3s_version: "v1.36.2+k3s1"
+    flannel_iface: "eth0"
+    cluster_cidr: "10.42.0.0/16"
+    service_cidr: "10.43.0.0/16"
+    vm_subnet: "192.168.18.0/24"
+    nodeport_range_start: 30000
+    nodeport_range_end: 32767
+    k3s_token_path: "/var/lib/rancher/k3s/server/node-token"
+    k3s_kubeconfig_path: "/etc/rancher/k3s/k3s.yaml"

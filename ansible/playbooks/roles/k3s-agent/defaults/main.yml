@@ -1,0 +1,1 @@
+k3s_token: "{{ lookup('file', local_tmp_dir + '/node-token', errors='strict') }}"

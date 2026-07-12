@@ -1,0 +1,5 @@
+- name: Reload and restart Ollama
+  ansible.builtin.systemd:
+    name: ollama
+    state: restarted
+    daemon_reload: true
